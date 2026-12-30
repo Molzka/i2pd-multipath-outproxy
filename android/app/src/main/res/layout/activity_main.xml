@@ -37,7 +37,16 @@
             android:layout_width="match_parent"
             android:layout_height="@dimen/bundle_h"
             android:layout_marginTop="@dimen/s5"
-            android:importantForAccessibility="yes" />
+            android:importantForAccessibility="no" />
+
+        <TextView
+            android:id="@+id/route_progress"
+            style="@style/Text.Help"
+            android:breakStrategy="balanced"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/s2"
+            android:visibility="gone" />
 
         <TextView
             android:id="@+id/phase"
@@ -72,6 +81,71 @@
             android:text="@string/action_disconnect"
             android:visibility="gone" />
 
+        <LinearLayout
+            android:id="@+id/stats"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/s4"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <LinearLayout style="@style/StatCell">
+                    <TextView style="@style/Text.StatLabel" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/stat_rtt" />
+                    <TextView android:id="@+id/stat_rtt" style="@style/Text.Stat" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+                </LinearLayout>
+                <Button
+                    android:id="@+id/ping"
+                    style="@style/Button.Quiet"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:paddingStart="@dimen/s2"
+                    android:paddingEnd="@dimen/s2"
+                    android:text="@string/action_ping" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/ping_result"
+                style="@style/Text.Body"
+                android:breakStrategy="balanced"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/s2"
+                android:accessibilityLiveRegion="polite"
+                android:visibility="gone" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/s4"
+                android:baselineAligned="false"
+                android:orientation="horizontal">
+
+                <LinearLayout style="@style/StatCell">
+                    <TextView style="@style/Text.StatLabel" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/stat_down" />
+                    <TextView android:id="@+id/stat_down_rate" style="@style/Text.Stat" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+                    <TextView android:id="@+id/stat_down" style="@style/Text.Help" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+                </LinearLayout>
+                <LinearLayout style="@style/StatCell">
+                    <TextView style="@style/Text.StatLabel" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/stat_up" />
+                    <TextView android:id="@+id/stat_up_rate" style="@style/Text.Stat" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+                    <TextView android:id="@+id/stat_up" style="@style/Text.Help" android:layout_width="wrap_content" android:layout_height="wrap_content" />
+                </LinearLayout>
+            </LinearLayout>
+            <TextView
+                android:id="@+id/stat_time"
+                style="@style/Text.Help"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/s2" />
+        </LinearLayout>
+
         <TextView
             android:id="@+id/protection_state"
             style="@style/Text.Help"
@@ -88,32 +162,6 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="@dimen/s2"
             android:text="@string/protection_settings" />
-
-        <LinearLayout
-            android:id="@+id/stats"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="@dimen/s5"
-            android:baselineAligned="false"
-            android:orientation="horizontal">
-
-            <LinearLayout style="@style/StatCell">
-                <TextView android:id="@+id/stat_down" style="@style/Text.Stat" android:layout_width="wrap_content" android:layout_height="wrap_content" />
-                <TextView style="@style/Text.StatLabel" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/stat_down" />
-            </LinearLayout>
-            <LinearLayout style="@style/StatCell">
-                <TextView android:id="@+id/stat_up" style="@style/Text.Stat" android:layout_width="wrap_content" android:layout_height="wrap_content" />
-                <TextView style="@style/Text.StatLabel" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/stat_up" />
-            </LinearLayout>
-            <LinearLayout style="@style/StatCell">
-                <TextView android:id="@+id/stat_rtt" style="@style/Text.Stat" android:layout_width="wrap_content" android:layout_height="wrap_content" />
-                <TextView style="@style/Text.StatLabel" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/stat_rtt" />
-            </LinearLayout>
-            <LinearLayout style="@style/StatCell">
-                <TextView android:id="@+id/stat_time" style="@style/Text.Stat" android:layout_width="wrap_content" android:layout_height="wrap_content" />
-                <TextView style="@style/Text.StatLabel" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="@string/stat_time" />
-            </LinearLayout>
-        </LinearLayout>
 
         <View style="@style/Rule" android:layout_marginTop="@dimen/s6" />
 
@@ -227,7 +275,15 @@
             android:layout_marginTop="@dimen/s6"
             android:text="@string/section_tunnels" />
 
+        <Switch
+            android:id="@+id/adaptive"
+            style="@style/SettingsSwitch"
+            android:layout_marginTop="@dimen/s2"
+            android:saveEnabled="false"
+            android:text="@string/adaptive" />
+
         <TextView
+            android:id="@+id/links_label"
             style="@style/Text.Body"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
@@ -247,6 +303,7 @@
         </RadioGroup>
 
         <TextView
+            android:id="@+id/links_help"
             style="@style/Text.Help"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

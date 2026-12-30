@@ -15,24 +15,39 @@
     <string name="detail_stopped">VPN отключён. Прямой доступ зависит от системной настройки «Блокировать соединения без VPN».</string>
     <string name="detail_starting">Запускаем i2pd, agg-tunnel и i2pmux.</string>
     <string name="detail_bootstrap">Известно маршрутизаторов: %1$d. Первый запуск обычно занимает несколько минут. Приложения внутри VPN ожидают подключения.</string>
-    <string name="detail_tunnels">Готово туннелей: %1$d из %2$d. Приложения внутри VPN ожидают подключения.</string>
-    <string name="detail_handshake">Туннелей: %1$d из %2$d. Ждём ответа выходного сервера.</string>
+    <string name="detail_tunnels">Роутер строит туннели I2P. Приложения в VPN пока ждут подключения.</string>
+    <string name="detail_handshake">Ждём первого ответа выходного сервера.</string>
+    <string name="detail_local_tunnel">Локальный туннель ещё недоступен. Повторяем подключение.</string>
+    <string name="detail_timeout">Выходной сервер не ответил вовремя. Повторяем запрос.</string>
+    <string name="detail_unavailable">Не удалось установить связь с выходным сервером. Пробуем снова.</string>
     <string name="phase_wait_router">Ждём i2pd</string>
     <string name="detail_starting_ext">Подключаемся к установленному i2pd по SAM.</string>
     <string name="detail_sam_unreachable">SAM не отвечает по адресу %1$s. Запустите роутер и проверьте адрес в настройках. Приложения внутри VPN ожидают подключения.</string>
-    <string name="detail_sam_links">Ваш i2pd строит каналы: готово %1$d из %2$d. Приложения внутри VPN ожидают подключения.</string>
-    <string name="detail_sam_handshake">Каналов: %1$d из %2$d. Ждём ответа выходного сервера.</string>
+    <string name="detail_sam_links">Внешний роутер создаёт каналы SAM. Приложения в VPN пока ждут подключения.</string>
     <string name="detail_last_error">Последняя ошибка: %1$s</string>
-    <string name="detail_ready">Трафик приложений внутри VPN идёт через I2P. Задержка %1$s с, соединений: %2$d.</string>
+    <string name="detail_ready">Трафик VPN идёт через I2P. Активных соединений: %1$d.</string>
+    <string name="route_tunnels">Туннелей I2P %1$d</string>
+    <string name="route_sam">Каналы SAM %1$d/%2$d</string>
+    <string name="route_progress">%1$s  ·  Сессии с сервером\u00a0%2$d/%3$d</string>
+    <string name="action_ping">Проверить связь</string>
+    <string name="ping_wait">Проверяем…</string>
+    <string name="ping_success">Лучший пинг %1$s  ·  Ответов %2$d\u00a0из\u00a0%3$d</string>
+    <string name="ping_no_reply">Нет ответа от сервера  ·  0\u00a0из\u00a0%1$d сессий</string>
+    <string name="ping_failed">Не удалось измерить задержку. Повторите проверку.</string>
+    <string name="rtt_sub_ms">менее 1 мс</string>
+    <string name="rtt_ms">%1$d мс</string>
+    <string name="rtt_seconds">%1$s с</string>
+    <string name="stat_rate">%1$s/с</string>
+    <string name="stat_volume">Всего %1$s</string>
 
     <string name="action_connect">Подключить</string>
     <string name="action_disconnect">Отключить</string>
     <string name="action_settings">Настройки</string>
 
-    <string name="stat_up">отправлено</string>
-    <string name="stat_down">получено</string>
-    <string name="stat_rtt">задержка</string>
-    <string name="stat_time">в сети</string>
+    <string name="stat_up">отдача</string>
+    <string name="stat_down">загрузка</string>
+    <string name="stat_rtt">фоновый пинг</string>
+    <string name="stat_time">В сети %1$s</string>
 
     <string name="section_server">Выходной сервер</string>
     <string name="server_hint">xxxx…xxxx.b32.i2p</string>
@@ -57,8 +72,12 @@
     <string name="sam_wrong_file">Это не i2pd.conf. Выберите файл i2pd.conf в папке i2pd.</string>
 
     <string name="section_tunnels">Каналы</string>
+    <string name="adaptive">Автоподбор каналов и сессий</string>
+    <string name="links_limit">Максимум каналов</string>
+    <string name="adaptive_help">При нагрузке клиент пробует дополнительные каналы и сессии. Если скорость не растёт, он освобождает их после завершения передач.</string>
+    <string name="adaptive_progress">Авто · %1$d\u00a0из\u00a0%2$d каналов</string>
     <string name="links_label">Параллельных каналов</string>
-    <string name="links_help">Каналы передают данные параллельно. Больше каналов может повысить скорость, но увеличивает расход памяти и батареи.</string>
+    <string name="links_help">Все выбранные каналы работают в одной группе с тремя сессиями. Больше каналов расходует больше памяти и заряда.</string>
     <string name="hops_label">Прыжков на стороне телефона</string>
     <string name="hops_help">Больше прыжков увеличивает путь через сеть I2P и обычно задержку. Меньше прыжков снижает задержку, но сокращает число промежуточных узлов.</string>
     <string name="settings_locked">Отключитесь, чтобы изменить настройки.</string>
@@ -69,12 +88,12 @@
     <string name="log_copied">Журнал скопирован</string>
     <string name="log_empty">Пока пусто. Здесь появятся сообщения i2pd, agg-tunnel и i2pmux.</string>
 
-    <string name="bundle_desc">Готово каналов: %1$d из %2$d</string>
     <string name="bundle_phone">телефон</string>
     <string name="bundle_exit">выход</string>
     <string name="bundle_net">интернет</string>
 
     <string name="notif_channel">Состояние VPN</string>
+    <string name="notif_ready">Пинг %1$s · Сессии %2$d/%3$d · Соединений %4$d</string>
     <string name="err_no_address">Укажите адрес выходного сервера.</string>
     <string name="err_vpn_denied">Android не разрешил создать VPN. Возможно, включён другой постоянный VPN.</string>
     <string name="err_crashing">%1$s постоянно падает. Подробности в журнале.</string>

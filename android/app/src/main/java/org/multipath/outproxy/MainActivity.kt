@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.text.Editable
@@ -25,6 +26,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.RadioGroup
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 
@@ -38,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var address: EditText
     private lateinit var addressHelp: TextView
     private lateinit var links: RadioGroup
+    private lateinit var adaptive: Switch
     private lateinit var hops: RadioGroup
     private lateinit var locked: TextView
     private lateinit var log: TextView
@@ -47,6 +50,11 @@ class MainActivity : Activity() {
     private lateinit var statDown: TextView
     private lateinit var statRtt: TextView
     private lateinit var statTime: TextView
+    private lateinit var upRate: TextView
+    private lateinit var downRate: TextView
+    private lateinit var routeProgress: TextView
+    private lateinit var ping: Button
+    private lateinit var pingResult: TextView
     private lateinit var router: RadioGroup
     private lateinit var routerHelp: TextView
     private lateinit var externalBox: View
@@ -83,6 +91,7 @@ class MainActivity : Activity() {
         address = findViewById(R.id.address)
         addressHelp = findViewById(R.id.address_help)
         links = findViewById(R.id.links)
+        adaptive = findViewById(R.id.adaptive)
         hops = findViewById(R.id.hops)
         locked = findViewById(R.id.locked)
         log = findViewById(R.id.log)
@@ -92,6 +101,12 @@ class MainActivity : Activity() {
         statDown = findViewById(R.id.stat_down)
         statRtt = findViewById(R.id.stat_rtt)
         statTime = findViewById(R.id.stat_time)
+        upRate = findViewById(R.id.stat_up_rate)
+        downRate = findViewById(R.id.stat_down_rate)
+        routeProgress = findViewById(R.id.route_progress)
+        ping = findViewById(R.id.ping)
+        pingResult = findViewById(R.id.ping_result)
+        ping.setOnClickListener { StatusBus.requestPing?.invoke() }
         router = findViewById(R.id.router)
         routerHelp = findViewById(R.id.router_help)
         externalBox = findViewById(R.id.external_box)
@@ -350,6 +365,12 @@ class MainActivity : Activity() {
             false
         }
 
+        adaptive.isChecked = settings.adaptive
+        renderMode()
+        adaptive.setOnCheckedChangeListener { _, checked ->
+            settings.adaptive = checked
+            renderMode()
+        }
         links.check(
             when (settings.links) { 8 -> R.id.links_8; 24 -> R.id.links_24; 32 -> R.id.links_32; else -> R.id.links_16 }
         )
@@ -366,6 +387,11 @@ class MainActivity : Activity() {
     private fun showAddressError(error: Boolean) {
         addressHelp.setText(if (error) R.string.server_invalid else R.string.server_help)
         addressHelp.setTextColor(getColor(if (error) R.color.error else R.color.text_dim))
+    }
+
+    private fun renderMode() {
+        findViewById<TextView>(R.id.links_label).setText(if (adaptive.isChecked) R.string.links_limit else R.string.links_label)
+        findViewById<TextView>(R.id.links_help).setText(if (adaptive.isChecked) R.string.adaptive_help else R.string.links_help)
     }
 
     private val active get() = status.phase != Phase.STOPPED && status.phase != Phase.ERROR
@@ -424,6 +450,7 @@ class MainActivity : Activity() {
         displayedProfileId = profiles.selectedId
         address.setText(settings.serverAddress)
         router.check(if (settings.externalRouter) R.id.router_external else R.id.router_builtin)
+        adaptive.isChecked = settings.adaptive
         links.check(when (settings.links) {
             8 -> R.id.links_8
             24 -> R.id.links_24
@@ -444,9 +471,20 @@ class MainActivity : Activity() {
         detail.text = Texts.detail(this, s)
 
         val linksNow = if (active) s.links else settings.links
+        val showRoute = active && s.phase !in setOf(Phase.WAITING, Phase.BLOCKED, Phase.STOPPING)
+        routeProgress.visibility = if (showRoute) View.VISIBLE else View.GONE
+        routeProgress.text = if (s.adaptiveLimit > 0) {
+            getString(R.string.adaptive_progress, s.links, s.adaptiveLimit) + "\n" + Texts.routeProgress(this, s)
+        } else Texts.routeProgress(this, s)
+        findViewById<View>(R.id.stats).visibility = if (showRoute) View.VISIBLE else View.GONE
+        ping.isEnabled = s.canPing && !s.pinging
+        ping.alpha = if (ping.isEnabled) 1f else 0.6f
+        ping.setText(if (s.pinging) R.string.ping_wait else R.string.action_ping)
+        pingResult.visibility = if (s.pingResult == null) View.GONE else View.VISIBLE
+        pingResult.text = s.pingResult
         bundle.set(
             linksNow,
-            if (active) BundleView.litLinks(s) else 0,
+            if (showRoute) BundleView.litLinks(s) else 0,
             when (s.phase) {
                 Phase.READY -> BundleView.ExitState.READY
                 Phase.ERROR, Phase.BLOCKED -> BundleView.ExitState.ERROR
@@ -473,6 +511,7 @@ class MainActivity : Activity() {
         })
 
         val editable = !active
+        adaptive.isEnabled = editable
         address.isEnabled = editable
         for (g in listOf(router, links, hops)) for (i in 0 until g.childCount) g.getChildAt(i).isEnabled = editable
         locked.visibility = if (editable) View.GONE else View.VISIBLE
@@ -480,13 +519,16 @@ class MainActivity : Activity() {
     }
 
     private fun renderStats(s: Status) {
-        val on = active
-        val dash = "-"
-        statDown.text = if (on) Texts.bytes(s.down) else dash
-        statUp.text = if (on) Texts.bytes(s.up) else dash
-        statRtt.text = if (s.phase == Phase.READY) Texts.seconds(s.rttMs) + " s" else dash
-        statTime.text = if (s.phase == Phase.READY && s.readySince > 0)
-            Texts.duration(System.currentTimeMillis() - s.readySince) else dash
+        if (!active) return
+        val fresh = SystemClock.elapsedRealtime() - s.sampledAt < 6000
+        fun rate(value: Long?) = if (fresh && value != null) getString(R.string.stat_rate, Texts.bytes(value)) else "—"
+        downRate.text = rate(s.downRate)
+        upRate.text = rate(s.upRate)
+        statDown.text = getString(R.string.stat_volume, Texts.bytes(s.down))
+        statUp.text = getString(R.string.stat_volume, Texts.bytes(s.up))
+        statRtt.text = if (fresh && s.phase == Phase.READY) Texts.latency(this, s.rttMs) else "—"
+        statTime.visibility = if (s.readySince > 0) View.VISIBLE else View.GONE
+        if (s.readySince > 0) statTime.text = getString(R.string.stat_time, Texts.duration(System.currentTimeMillis() - s.readySince))
     }
 
     companion object {

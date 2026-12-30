@@ -16,6 +16,10 @@ class Settings(context: Context) {
         get() = p.getInt("links", 16).takeIf { it in SUPPORTED_LINKS } ?: 16
         set(v) = p.edit().putInt("links", v.takeIf { it in SUPPORTED_LINKS } ?: 16).apply()
 
+    var adaptive: Boolean
+        get() = p.getBoolean("adaptive", true)
+        set(v) = p.edit().putBoolean("adaptive", v).apply()
+
     var hops: Int
         get() = p.getInt("hops", 3).coerceIn(1, 3)
         set(v) = p.edit().putInt("hops", v.coerceIn(1, 3)).apply()
@@ -64,14 +68,14 @@ class Settings(context: Context) {
         set(v) = p.edit().putBoolean("metered", v).apply()
 
     fun resetConnectionDefaults() {
-        p.edit().remove("links").remove("hops").remove("external").remove("sam")
+        p.edit().remove("links").remove("adaptive").remove("hops").remove("external").remove("sam")
             .remove("dns").remove("mtu").remove("excluded_apps").remove("auto_reconnect")
             .remove("connect_on_open").remove("metered").apply()
     }
 
     internal fun snapshot() = ConnectionSettings(
         serverAddress, links, hops, externalRouter, samAddress, dnsServer, mtu,
-        excludedApps, autoReconnect, metered, basePort, webPassword,
+        excludedApps, autoReconnect, metered, basePort, webPassword, adaptive,
     )
 
     val basePort: Int get() = secretInt("base_port") { 20000 + rnd.nextInt(300) * 100 }
@@ -187,6 +191,7 @@ internal data class ConnectionSettings(
     val metered: Boolean,
     val basePort: Int,
     val webPassword: String,
+    val adaptive: Boolean,
 ) {
     val webPort: Int get() = basePort + 70
     val muxPort: Int get() = basePort + 90

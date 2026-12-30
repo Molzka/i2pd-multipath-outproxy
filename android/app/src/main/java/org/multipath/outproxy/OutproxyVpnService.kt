@@ -74,6 +74,12 @@ class OutproxyVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        StatusBus.requestPing = {
+            val current = engine
+            worker.execute {
+                if (!destroyed && current === engine) current?.ping()
+            }
+        }
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, getString(R.string.notif_channel), NotificationManager.IMPORTANCE_LOW)
         )
@@ -180,6 +186,7 @@ class OutproxyVpnService : VpnService() {
 
     override fun onDestroy() {
         destroyed = true
+        StatusBus.requestPing = null
         main.removeCallbacks(publishNetwork)
         if (monitoringNetwork) {
             getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(networkCallback)
@@ -215,7 +222,7 @@ class OutproxyVpnService : VpnService() {
     private fun updateNotification(s: Status) {
         if (destroyed || s.phase == Phase.STOPPED || s.phase == Phase.ERROR) return
         val title = Texts.headline(this, s)
-        val detail = Texts.detail(this, s)
+        val detail = Texts.notificationDetail(this, s)
         val now = SystemClock.elapsedRealtime()
         if (title == lastTitle && (detail == lastDetail || now - lastNotificationAt < 10_000)) return
         lastTitle = title
@@ -236,7 +243,7 @@ class OutproxyVpnService : VpnService() {
         val notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(Texts.headline(this, s))
-            .setContentText(Texts.detail(this, s))
+            .setContentText(Texts.notificationDetail(this, s))
             .setContentIntent(MainActivity.pendingIntent(this))
             .setOngoing(true)
             .setOnlyAlertOnce(true)

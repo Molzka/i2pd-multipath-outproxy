@@ -12,13 +12,22 @@ enum class Phase { STOPPED, STARTING, BOOTSTRAP, TUNNELS, HANDSHAKE, READY, WAIT
 data class Status(
     val phase: Phase = Phase.STOPPED,
     val links: Int = 16,
+    val adaptiveLimit: Int = 0,
     val clientTunnels: Int = 0,
     val expectedTunnels: Int = 80,
     val routers: Int = 0,
     val successRate: Int = -1,
     val rttMs: Long = 0,
+    val readySessions: Int = 0,
+    val totalSessions: Int = 0,
+    val muxError: String? = null,
+    val pinging: Boolean = false,
+    val pingResult: String? = null,
     val up: Long = 0,
     val down: Long = 0,
+    val sampledAt: Long = 0,
+    val upRate: Long? = null,
+    val downRate: Long? = null,
     val streams: Int = 0,
     val startedAt: Long = 0,
     val readySince: Long = 0,
@@ -28,9 +37,13 @@ data class Status(
     val lockdown: Boolean? = null,
     val samReachable: Boolean = false,
     val linkError: String? = null,
-)
+) {
+    val canPing: Boolean get() = totalSessions > 0 && (phase == Phase.READY || phase == Phase.HANDSHAKE)
+}
 
 object StatusBus {
+    // Set and invoked on the main thread, only while the VPN service exists.
+    var requestPing: (() -> Unit)? = null
     private val main = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArrayList<(Status) -> Unit>()
     private val logLines = ArrayDeque<String>()

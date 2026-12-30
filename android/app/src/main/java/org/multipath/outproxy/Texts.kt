@@ -4,6 +4,8 @@ import android.content.Context
 import java.util.Locale
 
 object Texts {
+    private val ru = Locale.forLanguageTag("ru")
+
     fun headline(c: Context, s: Status): String = c.getString(
         when (s.phase) {
             Phase.STOPPED -> R.string.phase_stopped
@@ -19,43 +21,52 @@ object Texts {
         }
     )
 
-    fun detail(c: Context, s: Status): String = if (s.phase == Phase.BLOCKED)
-        c.getString(R.string.detail_blocked, s.error.orEmpty())
-    else if (s.phase == Phase.WAITING) c.getString(R.string.detail_waiting)
-    else if (s.external) externalDetail(c, s) else when (s.phase) {
+    fun detail(c: Context, s: Status): String = when (s.phase) {
+        Phase.BLOCKED -> c.getString(R.string.detail_blocked, s.error.orEmpty())
+        Phase.WAITING -> c.getString(R.string.detail_waiting)
         Phase.STOPPED -> c.getString(R.string.detail_stopped)
-        Phase.STARTING -> c.getString(R.string.detail_starting)
-        Phase.BOOTSTRAP -> c.getString(R.string.detail_bootstrap, s.routers)
-        Phase.TUNNELS -> c.getString(R.string.detail_tunnels, s.clientTunnels, s.expectedTunnels)
-        Phase.HANDSHAKE -> c.getString(R.string.detail_handshake, s.clientTunnels, s.expectedTunnels)
-        Phase.READY -> c.getString(R.string.detail_ready, seconds(s.rttMs), s.streams)
-        Phase.WAITING, Phase.BLOCKED -> ""
+        Phase.STARTING -> c.getString(if (s.external) R.string.detail_starting_ext else R.string.detail_starting)
+        Phase.BOOTSTRAP -> if (s.external) c.getString(R.string.detail_sam_unreachable, Settings(c).samAddress)
+            else c.getString(R.string.detail_bootstrap, s.routers)
+        Phase.TUNNELS -> c.getString(if (s.external) R.string.detail_sam_links else R.string.detail_tunnels)
+        Phase.HANDSHAKE -> c.getString(when (s.muxError) {
+            "local_tunnel" -> R.string.detail_local_tunnel
+            "outproxy_timeout" -> R.string.detail_timeout
+            "outproxy_unavailable" -> R.string.detail_unavailable
+            else -> R.string.detail_handshake
+        }) + (s.linkError?.let { "\n" + c.getString(R.string.detail_last_error, it) } ?: "")
+        Phase.READY -> c.getString(R.string.detail_ready, s.streams)
         Phase.STOPPING -> ""
         Phase.ERROR -> s.error ?: ""
     }
 
-    private fun externalDetail(c: Context, s: Status): String = when (s.phase) {
-        Phase.STARTING -> c.getString(R.string.detail_starting_ext)
-        Phase.BOOTSTRAP -> c.getString(R.string.detail_sam_unreachable, Settings(c).samAddress)
-        Phase.TUNNELS -> c.getString(R.string.detail_sam_links, s.clientTunnels, s.links)
-        Phase.HANDSHAKE -> c.getString(R.string.detail_sam_handshake, s.clientTunnels, s.links) +
-            (s.linkError?.let { "\n" + c.getString(R.string.detail_last_error, it) } ?: "")
-        Phase.READY -> c.getString(R.string.detail_ready, seconds(s.rttMs), s.streams)
-        Phase.ERROR -> s.error ?: ""
-        Phase.STOPPED -> c.getString(R.string.detail_stopped)
-        Phase.WAITING, Phase.BLOCKED -> ""
-        Phase.STOPPING -> ""
+    fun routeProgress(c: Context, s: Status): String {
+        // i2pd also counts service tunnels and tunnels being replaced.
+        val path = if (s.external) c.getString(R.string.route_sam, s.clientTunnels, s.expectedTunnels)
+            else c.getString(R.string.route_tunnels, s.clientTunnels)
+        return if (s.totalSessions > 0) c.getString(R.string.route_progress, path, s.readySessions, s.totalSessions) else path
     }
 
-    fun seconds(ms: Long): String = String.format(Locale.US, "%.1f", ms / 1000.0)
+    fun notificationDetail(c: Context, s: Status): String = when (s.phase) {
+        Phase.READY -> c.getString(R.string.notif_ready, latency(c, s.rttMs), s.readySessions, s.totalSessions, s.streams)
+        Phase.TUNNELS -> routeProgress(c, s)
+        Phase.HANDSHAKE -> routeProgress(c, s) + ". " + detail(c, s)
+        else -> detail(c, s)
+    }
+
+    fun latency(c: Context, ms: Long): String = when {
+        ms < 1 -> c.getString(R.string.rtt_sub_ms)
+        ms < 1000 -> c.getString(R.string.rtt_ms, ms)
+        else -> c.getString(R.string.rtt_seconds, String.format(ru, "%.1f", ms / 1000.0))
+    }
 
     fun bytes(n: Long): String {
-        if (n < 1024) return "$n B"
-        val units = arrayOf("KB", "MB", "GB", "TB")
+        if (n < 1024) return "$n Б"
+        val units = arrayOf("КБ", "МБ", "ГБ", "ТБ")
         var v = n / 1024.0
         var i = 0
         while (v >= 1024 && i < units.lastIndex) { v /= 1024; i++ }
-        return String.format(Locale.US, if (v < 10) "%.1f %s" else "%.0f %s", v, units[i])
+        return String.format(ru, if (v < 10) "%.1f %s" else "%.0f %s", v, units[i])
     }
 
     fun duration(ms: Long): String {

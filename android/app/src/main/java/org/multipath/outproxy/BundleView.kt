@@ -9,7 +9,6 @@ import android.graphics.Path
 import android.graphics.PathMeasure
 import android.util.AttributeSet
 import android.view.View
-import kotlin.math.roundToInt
 
 class BundleView @JvmOverloads constructor(
     context: Context, attrs: AttributeSet? = null,
@@ -72,7 +71,6 @@ class BundleView @JvmOverloads constructor(
         if (!ValueAnimator.areAnimatorsEnabled()) {
             target.copyInto(progress); exitProgress = exitTarget
         }
-        contentDescription = context.getString(R.string.bundle_desc, k, n)
         lastFrame = 0L
         postInvalidateOnAnimation()
     }
@@ -82,7 +80,9 @@ class BundleView @JvmOverloads constructor(
     private fun rebuild() {
         if (width == 0) return
         val pad = 10 * dp
-        px = pad; kx = width * 0.68f; ex = width - pad
+        val netWidth = label.measureText(context.getString(R.string.bundle_net))
+        val exitWidth = label.measureText(context.getString(R.string.bundle_exit))
+        px = pad; kx = minOf(width * 0.68f, width - netWidth - exitWidth / 2 - pad); ex = width - pad
         cy = (height - 18 * dp) / 2f
         val spread = cy - pad
         val list = ArrayList<Path>(n)
@@ -135,7 +135,7 @@ class BundleView @JvmOverloads constructor(
         fill.color = cBg
         c.drawCircle(kx, cy, r - 2.5f * dp, fill)
 
-        val ly = height - 3 * dp
+        val ly = height - maxOf(3 * dp, label.descent())
         label.textAlign = Paint.Align.LEFT
         c.drawText(context.getString(R.string.bundle_phone), 0f, ly, label)
         label.textAlign = Paint.Align.CENTER
@@ -154,6 +154,7 @@ class BundleView @JvmOverloads constructor(
     companion object {
         fun litLinks(s: Status): Int =
             if (s.expectedTunnels == 0) 0
-            else (s.clientTunnels.toFloat() / s.expectedTunnels * s.links).roundToInt()
+            else if (!s.external && s.adaptiveLimit > 0) (s.clientTunnels / 5).coerceAtMost(s.links)
+            else s.clientTunnels * s.links / s.expectedTunnels
     }
 }

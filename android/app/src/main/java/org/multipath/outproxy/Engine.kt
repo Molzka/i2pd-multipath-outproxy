@@ -46,25 +46,38 @@ internal class Engine(
     private var pollErrorLogged = false
     private var nextPollAt = 0L
     private var networkAvailable = true
+    private var pingId = 0L
+    private var pingTimer: ScheduledFuture<*>? = null
 
     val isBlocking: Boolean get() = !running && !cancelled && tun != null
 
     val isRunning: Boolean get() = running && !cancelled
 
-    private val links = settings.links
+    private val plan = ChannelPlan(settings)
+    private var groupCount = plan.initialCount
+    private val links get() = plan.width * groupCount
     private val external = settings.externalRouter
-    private val expectedTunnels = if (external) links else links * 5
-    private val processNames = if (external) listOf(SAM, AGG, MUX) else listOf(I2PD, AGG, MUX)
+    private val expectedTunnels get() = if (external) links else settings.links * 5
+    private val processNames get() = buildList {
+        if (!external) add(I2PD)
+        addAll(plan.workers(groupCount))
+        add(MUX)
+    }
+    private data class SamReport(val ready: Int, val reachable: Boolean, val error: String?)
+    private val samReports = mutableMapOf<String, SamReport>()
 
     fun start() {
         if (cancelled) return
         running = true
         restarts.clear()
         retryAfter.clear()
+        groupCount = plan.initialCount
+        samReports.clear()
         nextPollAt = 0L
         StatusBus.update {
             Status(phase = if (networkAvailable) Phase.STARTING else Phase.WAITING, links = links, expectedTunnels = expectedTunnels,
-                startedAt = System.currentTimeMillis(), external = external)
+                startedAt = System.currentTimeMillis(), external = external,
+                adaptiveLimit = if (settings.adaptive) settings.links else 0)
         }
         try {
             require(Settings.isValidAddress(settings.serverAddress)) { svc.getString(R.string.err_no_address) }
@@ -126,13 +139,24 @@ internal class Engine(
         running = false
         monitor?.cancel(false)
         stopProcesses()
-        StatusBus.update { it.copy(phase = Phase.BLOCKED, error = msg, readySince = 0, streams = 0) }
+        StatusBus.update { it.withoutMux().copy(phase = Phase.BLOCKED, error = msg) }
     }
 
     private fun stopProcesses() {
-        val processes = synchronized(procs) { processNames.reversed().mapNotNull { procs.remove(it) } }
+        pingTimer?.cancel(false)
+        stopWorkers(processNames)
+    }
+
+    private fun stopWorkers(names: List<String>) {
+        val processes = synchronized(procs) { names.asReversed().mapNotNull { procs.remove(it) } }
         for (p in processes) try { p.destroy() } catch (_: Exception) {}
         for (p in processes) stopProcess(p)
+        for (name in names) {
+            samReports.remove(name)
+            restarts.remove(name)
+            startedAt.remove(name)
+            retryAfter.remove(name)
+        }
     }
 
     fun networkChanged(available: Boolean) {
@@ -140,7 +164,7 @@ internal class Engine(
         networkAvailable = available
         if (!running || cancelled) return
         StatusBus.update { s ->
-            val next = if (available) s else s.copy(readySince = 0, rttMs = 0)
+            val next = if (available) s else s.withoutMux()
             next.copy(phase = phaseOf(next))
         }
     }
@@ -222,7 +246,10 @@ internal class Engine(
         val dest = settings.serverAddress
         val hops = settings.hops
         val variance = if (hops > 1) -1 else 0
-        return (1..links).joinToString("\n") { i ->
+        // Reloading these transient destinations would break live streams.
+        // Idle unused pools in place and wake them on the next TCP accept.
+        val idle = if (settings.adaptive) "i2cp.closeIdleTime = 180000\n" else ""
+        return (1..settings.links).joinToString("\n") { i ->
             """
             |[o$i]
             |type = client
@@ -242,7 +269,7 @@ internal class Engine(
             |i2p.streaming.maxWindowSize = 512
             |i2p.streaming.answerPings = true
             |crypto.ratchet.inboundTags = 2400
-            |""".trimMargin()
+            |""".trimMargin() + "\n" + idle
         }
     }
 
@@ -280,6 +307,28 @@ internal class Engine(
         }
     }
 
+    // The MUX retires a group only after its last session has drained.
+    private fun resizeGroups(target: Int) {
+        if (target !in 1..plan.groups.size || target == groupCount) return
+        val old = plan.workers(groupCount)
+        val next = plan.workers(target)
+        groupCount = target
+        StatusBus.log("app", "active groups: $groupCount, channels: $links/${settings.links}")
+        if (old.size > next.size) {
+            stopWorkers(old.drop(next.size))
+        } else {
+            for (name in next.drop(old.size)) {
+                if (!running) return
+                try {
+                    startProcess(name)
+                } catch (e: Exception) {
+                    StatusBus.log("app", "$name start failed: $e")
+                    if (!scheduleRetry(name, SystemClock.elapsedRealtime())) return
+                }
+            }
+        }
+    }
+
     private fun command(name: String): List<String> = when (name) {
         I2PD -> listOf(
             bin("libi2pd.so"),
@@ -291,31 +340,32 @@ internal class Engine(
             "--pidfile=${File(dataDir, "i2pd.pid").absolutePath}",
             "--log=stdout",
         )
-        AGG -> buildList {
-            add(bin("libaggtunnel.so"))
-            add("--cfg"); add(File(dataDir, "multipath.cfg").absolutePath)
-            add("client")
-            for (i in 0 until links) { add("--tcp"); add("127.0.0.1:${settings.basePort + i}") }
-            add("-p"); add("1081:${settings.muxPort}")
-            add("--tcp-link-filter"); add("none")
-            add("-4"); add("-n")
-        }
-        SAM -> listOf(
-            bin("libi2pmux.so"), "sam",
-            "-sam", settings.samAddress,
-            "-dest", settings.serverAddress,
-            "-links", links.toString(),
-            "-listen-base", settings.basePort.toString(),
-            "-hops", settings.hops.toString(),
-            "-watch-stdin",
-        )
         MUX -> listOf(
             bin("libi2pmux.so"), "vpn",
             "-fd-sock", sockPath,
-            "-upstream", "127.0.0.1:${settings.muxPort}",
+            "-upstream", plan.upstreams,
             "-mtu", settings.mtu.toString(),
-        )
-        else -> error(name)
+        ) + if (settings.adaptive) listOf("-adaptive", "-sessions", "8") else emptyList()
+        else -> {
+            val group = plan.groups.single { it.sam == name || it.agg == name }
+            if (name == group.sam) listOf(
+                bin("libi2pmux.so"), "sam",
+                "-sam", settings.samAddress,
+                "-dest", settings.serverAddress,
+                "-links", plan.width.toString(),
+                "-listen-base", group.ports.first.toString(),
+                "-hops", settings.hops.toString(),
+                "-watch-stdin",
+            ) else buildList {
+                add(bin("libaggtunnel.so"))
+                add("--cfg"); add(File(dataDir, "multipath.cfg").absolutePath)
+                add("client")
+                for (port in group.ports) { add("--tcp"); add("127.0.0.1:$port") }
+                add("-p"); add("1081:${group.muxPort}")
+                add("--tcp-link-filter"); add("none")
+                add("-4"); add("-n")
+            }
+        }
     }
 
     private fun bin(name: String) = File(binDir, name).absolutePath
@@ -325,6 +375,9 @@ internal class Engine(
         val p = ProcessBuilder(command(name))
             .directory(dataDir)
             .redirectErrorStream(true)
+            .apply {
+                if (settings.adaptive && name.startsWith("agg-tunnel-")) environment()["TOKIO_WORKER_THREADS"] = "2"
+            }
             .start()
         synchronized(procs) { procs[name] = p }
         startedAt[name] = SystemClock.elapsedRealtime()
@@ -340,11 +393,12 @@ internal class Engine(
     private fun readOutput(name: String, p: Process) {
         try {
             p.inputStream.bufferedReader().forEachLine { line ->
-                if (line.startsWith("{") && (name == MUX || name == SAM)) {
+                if (line.startsWith("{") && (name == MUX || name.startsWith("sam-"))) {
+                    val receivedAt = SystemClock.elapsedRealtime()
                     try {
                         worker.execute {
                             if (running && synchronized(procs) { procs[name] === p } && p.isAliveCompat()) {
-                                if (name == MUX) onMuxStatus(line) else onSamStatus(line)
+                                if (name == MUX) onMuxStatus(line, receivedAt) else onSamStatus(name, line)
                             }
                         }
                     } catch (_: RejectedExecutionException) {}
@@ -440,25 +494,46 @@ internal class Engine(
         }
     }
 
+    private fun Status.withoutMux() = copy(
+        readySince = 0, streams = 0, rttMs = 0, readySessions = 0, totalSessions = 0,
+        muxError = null, sampledAt = 0, upRate = null, downRate = null, pinging = false, pingResult = null,
+    )
+
     private fun markUnavailable(name: String) {
+        samReports.remove(name)
+        val usable = hasTransport()
         StatusBus.update { s ->
-            val next = s.copy(
-                readySince = 0,
-                streams = 0,
-                rttMs = 0,
-                clientTunnels = if (name == I2PD || name == SAM) 0 else s.clientTunnels,
-                routers = if (name == I2PD) 0 else s.routers,
-                samReachable = if (name == SAM) false else s.samReachable,
-            )
+            val base = if (name == MUX || !usable) s.withoutMux() else s
+            val next = if (name == I2PD) base.copy(clientTunnels = 0, routers = 0) else base.withChannels()
             next.copy(phase = phaseOf(next))
         }
     }
+
+    private fun hasTransport(): Boolean = synchronized(procs) {
+        (external || procs[I2PD]?.isAliveCompat() == true) && plan.groups.take(groupCount).any {
+            procs[it.agg]?.isAliveCompat() == true && (!external || procs[it.sam]?.isAliveCompat() == true)
+        }
+    }
+
+    private fun Status.withChannels() = copy(
+        links = this@Engine.links,
+        expectedTunnels = this@Engine.expectedTunnels,
+        clientTunnels = if (external) samReports.values.sumOf { it.ready } else clientTunnels,
+        samReachable = samReports.values.any { it.reachable },
+        linkError = samReports.values.firstNotNullOfOrNull { it.error },
+    )
 
     private fun scheduleRetry(name: String, now: Long): Boolean {
         if (!running) return false
         val attempts = (restarts[name] ?: 0) + 1
         restarts[name] = attempts
         if (!settings.autoReconnect || attempts > 20) {
+            // A failed optional group must not take working siblings down.
+            if (name != MUX && name != I2PD && hasTransport()) {
+                retryAfter[name] = if (settings.autoReconnect) now + 60_000L else Long.MAX_VALUE
+                StatusBus.log("app", "$name unavailable, keeping healthy groups")
+                return true
+            }
             fail(svc.getString(if (settings.autoReconnect) R.string.err_crashing else R.string.err_process_stopped, name))
             return false
         }
@@ -496,17 +571,62 @@ internal class Engine(
         }
     }
 
-    private fun onMuxStatus(line: String) {
+    fun ping() {
+        val status = StatusBus.status
+        if (!isRunning || !networkAvailable || !status.canPing || status.pinging) return
+        val mux = synchronized(procs) { procs[MUX] } ?: return
+        val id = ++pingId
+        pingTimer?.cancel(false)
+        StatusBus.update { it.copy(pinging = true, pingResult = null) }
+        try {
+            mux.outputStream.write("ping $id\n".toByteArray())
+            mux.outputStream.flush()
+            pingTimer = worker.schedule({
+                if (running && pingId == id && StatusBus.status.pinging) finishPing(svc.getString(R.string.ping_failed))
+            }, 20, TimeUnit.SECONDS)
+        } catch (_: java.io.IOException) {
+            finishPing(svc.getString(R.string.ping_failed))
+        }
+    }
+
+    private fun finishPing(message: String) {
+        pingTimer?.cancel(false)
+        StatusBus.update { it.copy(pinging = false, pingResult = message) }
+        pingTimer = worker.schedule({
+            if (running) StatusBus.update { it.copy(pingResult = null) }
+        }, 30, TimeUnit.SECONDS)
+    }
+
+    private fun onMuxStatus(line: String, receivedAt: Long) {
         val j = try { JSONObject(line) } catch (_: Exception) { return }
+        if (j.has("ping_id")) {
+            if (j.optLong("ping_id") != pingId || !StatusBus.status.pinging) return
+            val count = j.optInt("answered")
+            val total = j.optInt("total_sessions")
+            val message = if (count > 0) {
+                svc.getString(R.string.ping_success, Texts.latency(svc, j.optLong("rtt_ms")), count, total)
+            } else svc.getString(R.string.ping_no_reply, total)
+            finishPing(message)
+            return
+        }
+        if (!networkAvailable) return
+        resizeGroups(j.optInt("active_groups", groupCount))
+        if (!isRunning || !hasTransport()) return
         val state = j.optString("state")
+        val up = j.optLong("up")
+        val down = j.optLong("down")
         StatusBus.update { s ->
-            val ready = networkAvailable && state == "ready" && synchronized(procs) {
-                processNames.all { procs[it]?.isAliveCompat() == true }
-            }
-            val next = s.copy(
+            val ready = state == "ready"
+            val interval = receivedAt - s.sampledAt
+            val comparable = s.sampledAt > 0 && interval in 1..10_000 && up >= s.up && down >= s.down
+            val next = s.withChannels().copy(
                 rttMs = j.optLong("rtt_ms"),
-                up = j.optLong("up"),
-                down = j.optLong("down"),
+                readySessions = j.optInt("ready_sessions"),
+                totalSessions = j.optInt("total_sessions"),
+                muxError = j.optString("error_kind").ifEmpty { null },
+                up = up, down = down, sampledAt = receivedAt,
+                upRate = if (comparable) (up - s.up) * 1000 / interval else null,
+                downRate = if (comparable) (down - s.down) * 1000 / interval else null,
                 streams = j.optInt("streams"),
                 readySince = if (ready) (if (s.readySince == 0L) System.currentTimeMillis() else s.readySince) else 0L,
                 error = null,
@@ -515,22 +635,16 @@ internal class Engine(
         }
     }
 
-    private fun onSamStatus(line: String) {
+    private fun onSamStatus(name: String, line: String) {
         val j = try { JSONObject(line) } catch (_: Exception) { return }
         val err = j.optString("error").ifEmpty { null }
-        if (err != null && err != lastSamError) StatusBus.log(SAM, err)
-        lastSamError = err
+        if (err != null && err != samReports[name]?.error) StatusBus.log(name, err)
+        samReports[name] = SamReport(j.optInt("ready").coerceIn(0, plan.width), j.optString("sam") == "ok", err)
         StatusBus.update { s ->
-            val next = s.copy(
-                samReachable = j.optString("sam") == "ok",
-                clientTunnels = j.optInt("ready"),
-                linkError = err,
-            )
+            val next = s.withChannels()
             next.copy(phase = phaseOf(next))
         }
     }
-
-    private var lastSamError: String? = null
 
     private fun phaseOf(s: Status): Phase = when {
         !running -> s.phase
@@ -544,9 +658,7 @@ internal class Engine(
     }
 
     companion object {
-        const val SAM = "sam"
         const val I2PD = "i2pd"
-        const val AGG = "agg-tunnel"
         const val MUX = "i2pmux"
     }
 }
