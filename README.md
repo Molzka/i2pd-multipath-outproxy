@@ -4,20 +4,22 @@ Android VPN и Linux SOCKS5 через несколько параллельны
 
 ## Android
 
-Версия 1.3.2, встроенный i2pd 3.0.0. Android 8 и новее.
+Версия 1.4.0, встроенный i2pd 3.0.0. Android 8 и новее.
 
-- [Скачать APK для ARM64](https://github.com/Molzka/i2pd-multipath-outproxy/releases/download/v1.3.2/multipath-i2p-1.3.2-arm64-v8a.apk)
-- [Скачать APK для x86_64](https://github.com/Molzka/i2pd-multipath-outproxy/releases/download/v1.3.2/multipath-i2p-1.3.2-x86_64.apk)
+- [Скачать APK для ARM64](https://github.com/Molzka/i2pd-multipath-outproxy/releases/download/v1.4.0/multipath-i2p-1.4.0-arm64-v8a.apk)
+- [Скачать APK для x86_64](https://github.com/Molzka/i2pd-multipath-outproxy/releases/download/v1.4.0/multipath-i2p-1.4.0-x86_64.apk)
 
 Вставьте адрес сервера и нажмите «Подключить». Первый запуск i2pd требует времени на вход в сеть.
 
-В настройках: DNS, MTU, исключения приложений, подключение при открытии и восстановление после сбоя. Каналы и прыжки выбираются на главном экране. Профили можно переносить файлом или QR. [Настройка профилей](android/README.md#профили).
+По умолчанию клиент сам подбирает число каналов и сессий. В разделе «Каналы» можно задать максимум или отключить автоподбор. Кнопка «Проверить связь» показывает пинг до выходного сервера и число ответивших сессий.
+
+В настройках можно изменить DNS и MTU, исключить приложения из VPN, включить подключение при открытии и восстановление после сбоя. Число прыжков выбирается на главном экране. Профили можно переносить файлом или QR. [Настройка профилей](android/README.md#профили).
 
 Можно использовать установленный I2P-роутер через SAM. Адрес по умолчанию — `127.0.0.1:7656`; SAM должен быть включён в роутере.
 
 Сам клиент и приложения-роутеры обходят VPN. Если включить в Android блокировку соединений без VPN, внешний роутер потеряет доступ к сети — используйте встроенный.
 
-[Релиз 1.3.2](https://github.com/Molzka/i2pd-multipath-outproxy/releases/tag/v1.3.2) · [Сборка APK](android/README.md)
+[Релиз 1.4.0](https://github.com/Molzka/i2pd-multipath-outproxy/releases/tag/v1.4.0) · [Сборка APK](android/README.md)
 
 ## Сервер
 
