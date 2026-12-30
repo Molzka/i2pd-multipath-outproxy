@@ -4,11 +4,9 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -73,13 +71,18 @@ func runVPN(args []string) error {
 	fs := flag.NewFlagSet("vpn", flag.ExitOnError)
 	fdSock := fs.String("fd-sock", "", "unix socket path to receive the TUN file descriptor on")
 	fdNum := fs.Int("fd", -1, "already open TUN file descriptor (alternative to -fd-sock)")
-	upstream := fs.String("upstream", "127.0.0.1:1090", "local agg-tunnel port of the mux service")
+	upstream := fs.String("upstream", "127.0.0.1:1090", "comma-separated local agg-tunnel addresses")
 	mtu := fs.Uint("mtu", 1500, "TUN MTU (must match VpnService.Builder.setMtu)")
 	interval := fs.Duration("status-interval", 2*time.Second, "status line interval")
 	logLevel := fs.String("log-level", "error", "tun2socks log level")
-	sessions := fs.Int("sessions", 3, "parallel sessions (aggregated connections)")
+	sessions := fs.Int("sessions", 3, "parallel sessions (maximum with -adaptive)")
+	adaptive := fs.Bool("adaptive", false, "adapt active sessions to demand (maximum 8)")
 	fs.Parse(args)
 
+	client, err := configuredClient(*upstream, *sessions, *adaptive)
+	if err != nil {
+		return err
+	}
 	if lvl, err := tlog.ParseLevel(*logLevel); err == nil {
 		if l, err := tlog.NewLeveled(lvl); err == nil {
 			tlog.SetLogger(l)
@@ -101,10 +104,9 @@ func runVPN(args []string) error {
 		return fmt.Errorf("set nonblock: %w", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 
-	client := NewClient(*upstream, *sessions)
 	go client.Run(ctx)
 
 	tunnel.T().SetProxy(&muxProxy{c: client})
@@ -121,33 +123,9 @@ func runVPN(args []string) error {
 		return fmt.Errorf("create stack: %w", err)
 	}
 
-	stop := make(chan struct{})
-	go func() {
-		io.Copy(io.Discard, os.Stdin)
-		close(stop)
-	}()
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
-
-	enc := json.NewEncoder(os.Stdout)
-	t := time.NewTicker(*interval)
-	defer t.Stop()
-	enc.Encode(client.Status())
-loop:
-	for {
-		select {
-		case <-t.C:
-			if enc.Encode(client.Status()) != nil {
-				break loop
-			}
-		case <-stop:
-			break loop
-		case <-sig:
-			break loop
-		}
-	}
+	err = serveVPNStatus(ctx, client, os.Stdin, os.Stdout, *interval)
 	cancel()
 	stack.Close()
 	dev.Close()
-	return nil
+	return err
 }

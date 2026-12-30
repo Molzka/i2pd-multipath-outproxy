@@ -116,16 +116,20 @@ func runServer(args []string) error {
 func runSocks(args []string) error {
 	fs := flag.NewFlagSet("socks", flag.ExitOnError)
 	listen := fs.String("listen", "127.0.0.1:1081", "SOCKS5 listen address")
-	upstream := fs.String("upstream", "127.0.0.1:1090", "local agg-tunnel port of the mux service")
+	upstream := fs.String("upstream", "127.0.0.1:1090", "comma-separated local agg-tunnel addresses")
 	statusEvery := fs.Duration("status-interval", time.Minute, "log session status this often (0 = never)")
-	sessions := fs.Int("sessions", 3, "parallel sessions (aggregated connections)")
+	sessions := fs.Int("sessions", 3, "parallel sessions (maximum with -adaptive)")
+	adaptive := fs.Bool("adaptive", false, "adapt active sessions to demand (maximum 8)")
 	fs.Parse(args)
 
+	c, err := configuredClient(*upstream, *sessions, *adaptive)
+	if err != nil {
+		return err
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
 	}
-	c := NewClient(*upstream, *sessions)
 	go c.Run(context.Background())
 	if *statusEvery > 0 {
 		go func() {

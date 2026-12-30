@@ -26,3 +26,11 @@ Additional lifecycle fixes preserve the yamux wire format:
   framing for every stream. Each queued frame has its own completion result.
 - Incoming data is read in bounded chunks without holding the stream's
   receive lock across socket I/O. FIN is applied after its accompanying data.
+- `PingContext(ctx)` measures a fresh round trip including the local send
+  queue. Cancellation removes the ping waiter and skips an unstarted frame.
+  A PING header already being written finishes independently, so canceling a
+  diagnostic request does not interrupt sibling streams. `Ping()` retains
+  its original timing after send completion; both methods clean up waiters
+  on every exit path.
+- `SendQueueLen()` exposes the current frame backlog to the client picker
+  without exposing the queue or its contents.

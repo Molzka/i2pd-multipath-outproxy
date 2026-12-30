@@ -75,6 +75,9 @@ type sendWait struct {
 	closed   <-chan struct{}
 	deadline func() time.Time
 	notify   <-chan struct{}
+	// Used only for owned, header-only PING frames. Once started, the writer
+	// can finish independently after the diagnostic caller stops waiting.
+	finishOnCancel bool
 }
 
 func (w sendWait) err() error {
@@ -154,6 +157,10 @@ func (s *Session) NumStreams() int {
 	s.streamLock.Unlock()
 	return num
 }
+
+// SendQueueLen reports the instantaneous number of frames waiting for the
+// session writer. It excludes the frame already being written.
+func (s *Session) SendQueueLen() int { return len(s.sendCh) }
 
 func (s *Session) Open() (net.Conn, error) {
 	conn, err := s.OpenStream()
@@ -318,30 +325,62 @@ func (s *Session) goAway(reason uint32) header {
 }
 
 func (s *Session) Ping() (time.Duration, error) {
+	return s.ping(context.Background(), false)
+}
+
+// PingContext measures a fresh round trip, including the local send queue.
+// Canceling it removes its waiter without closing the session. A queued PING
+// is skipped; a header already being written is allowed to finish intact.
+func (s *Session) PingContext(ctx context.Context) (time.Duration, error) {
+	return s.ping(ctx, true)
+}
+
+func (s *Session) ping(ctx context.Context, includeQueue bool) (time.Duration, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	start := time.Now()
 	ch := make(chan struct{})
 
 	s.pingLock.Lock()
 	id := s.pingID
+	for s.pings[id] != nil {
+		id++
+	}
+	s.pingID = id
 	s.pingID++
 	s.pings[id] = ch
 	s.pingLock.Unlock()
+	defer func() {
+		s.pingLock.Lock()
+		if s.pings[id] == ch {
+			delete(s.pings, id)
+		}
+		s.pingLock.Unlock()
+	}()
 
 	hdr := header(make([]byte, headerSize))
 	hdr.encode(typePing, flagSYN, 0, id)
-	if err := s.waitForSend(hdr, nil); err != nil {
+	if err := s.waitForSendErr(hdr, nil, sendWait{ctx: ctx, finishOnCancel: true}); err != nil {
 		return 0, err
 	}
 
-	start := time.Now()
+	if !includeQueue {
+		start = time.Now()
+	}
+	timer := time.NewTimer(s.config.ConnectionWriteTimeout)
+	defer timer.Stop()
 	select {
 	case <-ch:
-	case <-time.After(s.config.ConnectionWriteTimeout):
-		s.pingLock.Lock()
-		delete(s.pings, id)
-		s.pingLock.Unlock()
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-timer.C:
 		return 0, ErrTimeout
 	case <-s.shutdownCh:
 		return 0, ErrSessionShutdown
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 
 	return time.Since(start), nil
@@ -438,6 +477,12 @@ func (s *Session) cancelSend(ready *sendReady, err error) error {
 	if ready.finished {
 		ready.mu.Unlock()
 		return <-ready.Err
+	}
+	if ready.started && ready.wait.finishOnCancel && ready.wait.ctx.Err() != nil {
+		// The copied PING header remains owned by the writer; no caller
+		// buffer or stream state needs to survive until it finishes.
+		ready.mu.Unlock()
+		return err
 	}
 	ready.canceled = true
 	ready.Body = nil

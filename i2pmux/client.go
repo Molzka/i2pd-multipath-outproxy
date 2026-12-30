@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"runtime/debug"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,58 +17,74 @@ import (
 )
 
 type Client struct {
-	upstream string
-	slots    []*slot
-	pickMu   sync.Mutex
-	nextPick int
+	upstreams []string
+	pickMu    sync.Mutex // protects the active prefix, picker and scaling decisions
+	slots     []*slot
+	nextPick  int
+	probes    int
+	scale     *scaler
 
 	up, down atomic.Int64
+	sessions atomic.Int64
 }
 
 type slot struct {
-	c *Client
+	c        *Client
+	upstream string
+	ctx      context.Context
+	cancel   context.CancelFunc
+	metrics  slotMetrics // protected by c.pickMu
 
-	mu         sync.Mutex
-	sess       *yamux.Session
-	connecting chan struct{}
-	backoff    time.Duration
-	nextTry    time.Time
-	lastErr    string
+	mu          sync.Mutex
+	sess        *yamux.Session
+	connecting  chan struct{}
+	backoff     time.Duration
+	nextTry     time.Time
+	lastErr     string
+	lastErrKind string
 
-	ready    atomic.Bool
-	rttMs    atomic.Int64
-	sessions atomic.Int64
-	load     atomic.Int64
-	pending  atomic.Int64
+	ready   atomic.Bool
+	rttMs   atomic.Int64
+	bytes   atomic.Int64
+	pending atomic.Int64
 }
 
 func NewClient(upstream string, sessions int) *Client {
-	if sessions < 1 {
-		sessions = 1
-	}
-	c := &Client{upstream: upstream}
-	for i := 0; i < sessions; i++ {
-		c.slots = append(c.slots, &slot{c: c})
+	c := &Client{upstreams: strings.Split(upstream, ",")}
+	for i := 0; i < max(1, sessions); i++ {
+		c.addSlot()
 	}
 	return c
 }
 
-var errNoSession = errors.New("outproxy session is not available yet")
+func (c *Client) addSlot() *slot {
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &slot{c: c, upstream: c.upstreams[len(c.slots)%len(c.upstreams)], ctx: ctx, cancel: cancel}
+	c.slots = append(c.slots, s)
+	return s
+}
 
-func (s *slot) setErr(err error) {
+// A retired slot is never reused. Late dials and old ACKs cannot affect its
+// replacement. Closing a transport may block, so do it outside the picker.
+func (s *slot) retire() {
+	s.cancel()
 	s.mu.Lock()
-	s.lastErr = err.Error()
+	sess := s.sess
+	s.sess = nil
 	s.mu.Unlock()
+	if sess != nil {
+		go sess.Close()
+	}
 }
 
-func (s *slot) live() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.sess != nil && !s.sess.IsClosed()
-}
+var errNoSession = errors.New("outproxy session is not available yet")
 
 func (s *slot) session(ctx context.Context) (*yamux.Session, error) {
 	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return nil, errNoSession
+	}
 	if s.sess != nil && !s.sess.IsClosed() {
 		sess := s.sess
 		s.mu.Unlock()
@@ -97,11 +115,17 @@ func (s *slot) session(ctx context.Context) (*yamux.Session, error) {
 }
 
 func (s *slot) connect(done chan struct{}, wait time.Duration) {
+	defer close(done)
 	if wait > 0 {
-		time.Sleep(wait)
+		select {
+		case <-time.After(wait):
+		case <-s.ctx.Done():
+			return
+		}
 	}
 	var sess *yamux.Session
-	conn, err := net.DialTimeout("tcp", s.c.upstream, 5*time.Second)
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	conn, err := dialer.DialContext(s.ctx, "tcp", s.upstream)
 	if err == nil {
 		lowLatency(conn)
 		if _, err = io.WriteString(conn, preamble); err == nil {
@@ -113,8 +137,16 @@ func (s *slot) connect(done chan struct{}, wait time.Duration) {
 	}
 
 	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		if sess != nil {
+			sess.Close()
+		}
+		return
+	}
 	if err != nil {
 		s.lastErr = "local tunnel: " + err.Error()
+		s.lastErrKind = "local_tunnel"
 		if s.backoff == 0 {
 			s.backoff = 500 * time.Millisecond
 		} else if s.backoff < 10*time.Second {
@@ -123,17 +155,26 @@ func (s *slot) connect(done chan struct{}, wait time.Duration) {
 		s.nextTry = time.Now().Add(s.backoff)
 	} else {
 		s.sess = sess
-		s.sessions.Add(1)
+		s.ready.Store(false)
+		s.rttMs.Store(0)
+		s.lastErr, s.lastErrKind = "", ""
+		s.c.sessions.Add(1)
 		s.nextTry = time.Now().Add(2 * time.Second)
 	}
 	s.connecting = nil
 	s.mu.Unlock()
-	close(done)
 
 	if sess != nil {
 		go func() {
 			<-sess.CloseChan()
-			s.ready.Store(false)
+			s.mu.Lock()
+			if s.sess == sess {
+				s.ready.Store(false)
+				if s.lastErrKind == "" {
+					s.lastErr, s.lastErrKind = "outproxy session closed", "outproxy_unavailable"
+				}
+			}
+			s.mu.Unlock()
 		}()
 	}
 }
@@ -145,23 +186,22 @@ func (c *Client) pick() *slot {
 	// requests all sees the same idle slot until its first handshake finishes.
 	var best *slot
 	bestIndex, bestRank := 0, -1
-	var bestLoad int64
+	var bestCost int64
+	now := time.Now()
 	for offset := range c.slots {
 		i := (c.nextPick + offset) % len(c.slots)
 		s := c.slots[i]
-		rank := 0
-		if s.live() {
-			rank = 1
-			if s.ready.Load() {
-				rank = 2
-			}
+		rank, cost := s.cost(now)
+		if c.scale != nil && c.scale.drain && i == len(c.slots)-1 {
+			// Prefer any other ready path while the unsuccessful trial drains.
+			cost = 1 << 60
 		}
-		load := s.load.Load() + s.pending.Load()*(16<<10)
-		if best == nil || rank > bestRank || (rank == bestRank && load < bestLoad) {
-			best, bestIndex, bestRank, bestLoad = s, i, rank, load
+		if best == nil || rank > bestRank || (rank == bestRank && cost < bestCost) {
+			best, bestIndex, bestRank, bestCost = s, i, rank, cost
 		}
 	}
 	best.pending.Add(1)
+	best.metrics.lastPick = now
 	c.nextPick = (bestIndex + 1) % len(c.slots)
 	return best
 }
@@ -212,7 +252,6 @@ func (c *Client) open(ctx context.Context, cmd byte, a Addr) (*yamux.Stream, *sl
 			return nil, nil, err
 		}
 		st.SetDeadline(time.Time{})
-		sl.load.Add(16 << 10)
 		sl.pending.Add(-1)
 		return st, sl, nil
 	}
@@ -236,26 +275,29 @@ func (c *Client) DialUDP(ctx context.Context, a Addr, dst net.Addr) (*udpConn, e
 }
 
 func (s *slot) count(up, down int) {
-	s.load.Add(int64(up + down))
+	s.bytes.Add(int64(up + down))
 	s.c.up.Add(int64(up))
 	s.c.down.Add(int64(down))
 }
 
 func (c *Client) Run(ctx context.Context) {
 	for _, s := range c.slots {
-		go s.run(ctx)
+		go s.run()
 	}
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	var idle idleReleaser
+	last := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
-			return
-		case <-t.C:
 			for _, s := range c.slots {
-				s.load.Store(s.load.Load() / 2)
+				s.retire()
 			}
+			return
+		case now := <-t.C:
+			c.sample(now, now.Sub(last))
+			last = now
 			idle.tick(c.up.Load() + c.down.Load())
 		}
 	}
@@ -289,39 +331,45 @@ func (r *idleReleaser) tick(total int64) {
 	}
 }
 
-func (s *slot) run(ctx context.Context) {
+func (s *slot) run() {
 	t := time.NewTimer(0)
 	defer t.Stop()
 	for {
 		select {
-		case <-ctx.Done():
-			s.mu.Lock()
-			if s.sess != nil {
-				s.sess.Close()
-			}
-			s.mu.Unlock()
+		case <-s.ctx.Done():
 			return
 		case <-t.C:
 		}
 		next := 15 * time.Second
-		sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		sctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
 		sess, err := s.session(sctx)
 		cancel()
 		if err == nil {
 			var rtt time.Duration
 			rtt, err = sess.Ping()
-			if err == nil {
-				s.rttMs.Store(rtt.Milliseconds())
-				s.ready.Store(true)
-				s.mu.Lock()
-				s.backoff, s.lastErr = 0, ""
-				s.mu.Unlock()
-			} else {
-				s.setErr(fmt.Errorf("outproxy did not answer: %w", err))
+			s.mu.Lock()
+			// An old session's delayed ACK/error must not mark its replacement.
+			if s.sess == sess {
+				if err == nil && !sess.IsClosed() {
+					s.rttMs.Store(rtt.Milliseconds())
+					s.ready.Store(true)
+					s.backoff, s.lastErr, s.lastErrKind = 0, "", ""
+				} else {
+					s.ready.Store(false)
+					s.lastErrKind = "outproxy_unavailable"
+					if errors.Is(err, yamux.ErrTimeout) || errors.Is(err, yamux.ErrConnectionWriteTimeout) {
+						s.lastErrKind = "outproxy_timeout"
+					}
+					if err != nil {
+						s.lastErr = fmt.Sprintf("outproxy did not answer: %v", err)
+					} else {
+						s.lastErr = "outproxy session closed"
+					}
+				}
 			}
+			s.mu.Unlock()
 		}
 		if err != nil {
-			s.ready.Store(false)
 			next = 2 * time.Second
 		}
 		t.Reset(next)
@@ -329,21 +377,28 @@ func (s *slot) run(ctx context.Context) {
 }
 
 type Status struct {
-	State    string `json:"state"`
-	RttMs    int64  `json:"rtt_ms"`
-	Up       int64  `json:"up"`
-	Down     int64  `json:"down"`
-	Streams  int    `json:"streams"`
-	Sessions int64  `json:"sessions"`
-	Ready    int    `json:"ready_sessions"`
-	Error    string `json:"error,omitempty"`
+	State     string `json:"state"`
+	RttMs     int64  `json:"rtt_ms"`
+	Up        int64  `json:"up"`
+	Down      int64  `json:"down"`
+	Streams   int    `json:"streams"`
+	Sessions  int64  `json:"sessions"`
+	Ready     int    `json:"ready_sessions"`
+	Total     int    `json:"total_sessions"`
+	Groups    int    `json:"active_groups"`
+	Error     string `json:"error,omitempty"`
+	ErrorKind string `json:"error_kind,omitempty"`
 }
 
 func (c *Client) Status() Status {
-	st := Status{Up: c.up.Load(), Down: c.down.Load(), State: "connecting"}
+	c.pickMu.Lock()
+	slots := slices.Clone(c.slots)
+	c.pickMu.Unlock()
+	st := Status{Up: c.up.Load(), Down: c.down.Load(), State: "connecting", Total: len(slots),
+		Groups: min(len(slots), len(c.upstreams)), Sessions: c.sessions.Load()}
 	anyLive := false
-	for _, s := range c.slots {
-		st.Sessions += s.sessions.Load()
+	allLocal, timedOut, unavailable := true, false, false
+	for _, s := range slots {
 		s.mu.Lock()
 		live := s.sess != nil && !s.sess.IsClosed()
 		if live {
@@ -353,13 +408,16 @@ func (c *Client) Status() Status {
 		if st.Error == "" {
 			st.Error = s.lastErr
 		}
-		s.mu.Unlock()
+		allLocal = allLocal && s.lastErrKind == "local_tunnel"
+		timedOut = timedOut || s.lastErrKind == "outproxy_timeout"
+		unavailable = unavailable || s.lastErrKind == "outproxy_unavailable"
 		if live && s.ready.Load() {
-			st.Ready++
-			if rtt := s.rttMs.Load(); st.RttMs == 0 || rtt < st.RttMs {
+			if rtt := s.rttMs.Load(); st.Ready == 0 || rtt < st.RttMs {
 				st.RttMs = rtt
 			}
+			st.Ready++
 		}
+		s.mu.Unlock()
 	}
 	switch {
 	case st.Ready > 0:
@@ -368,7 +426,77 @@ func (c *Client) Status() Status {
 	case anyLive:
 		st.State = "handshake"
 	}
+	if st.Ready == 0 {
+		switch {
+		case timedOut:
+			st.ErrorKind = "outproxy_timeout"
+		case !anyLive && allLocal:
+			st.ErrorKind = "local_tunnel"
+		case unavailable:
+			st.ErrorKind = "outproxy_unavailable"
+		}
+	}
 	return st
+}
+
+type PingResult struct {
+	ID       int64 `json:"ping_id"`
+	Answered int   `json:"answered"`
+	Total    int   `json:"total_sessions"`
+	RttMs    int64 `json:"rtt_ms"`
+}
+
+// Ping checks only sessions already present at the start; it neither connects
+// new sessions nor changes the background readiness state.
+func (c *Client) Ping(ctx context.Context, id int64) PingResult {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	type reply struct {
+		slot *slot
+		sess *yamux.Session
+		rtt  time.Duration
+		err  error
+	}
+	var sessions []reply
+	c.pickMu.Lock()
+	slots := slices.Clone(c.slots)
+	c.probes++
+	c.pickMu.Unlock()
+	defer func() {
+		c.pickMu.Lock()
+		c.probes--
+		c.pickMu.Unlock()
+	}()
+	for _, sl := range slots {
+		sl.mu.Lock()
+		if sl.sess != nil && !sl.sess.IsClosed() {
+			sessions = append(sessions, reply{slot: sl, sess: sl.sess})
+		}
+		sl.mu.Unlock()
+	}
+	replies := make(chan reply, len(sessions))
+	for _, session := range sessions {
+		go func(r reply) {
+			r.rtt, r.err = r.sess.PingContext(ctx)
+			replies <- r
+		}(session)
+	}
+	for i := range sessions {
+		sessions[i] = <-replies
+	}
+	result := PingResult{ID: id, Total: len(slots)}
+	for _, r := range sessions {
+		r.slot.mu.Lock()
+		current := r.slot.sess == r.sess && !r.sess.IsClosed()
+		r.slot.mu.Unlock()
+		if r.err == nil && current {
+			if ms := r.rtt.Milliseconds(); result.Answered == 0 || ms < result.RttMs {
+				result.RttMs = ms
+			}
+			result.Answered++
+		}
+	}
+	return result
 }
 
 type tcpConn struct {
